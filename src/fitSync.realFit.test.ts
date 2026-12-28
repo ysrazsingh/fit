@@ -2904,6 +2904,42 @@ describe('FitSync', () => {
 		});
 	});
 
+	describe('Remote baseline recorded without the files being downloaded', () => {
+		it('pulls files the baseline claims were fetched but that never reached this device', async () => {
+			// What the settings tab leaves behind when a repo is first configured: the remote tree
+			// recorded as fetched, nothing written locally, no local baseline.
+			await remoteVault.setFile('notes/a.md', 'a');
+			await remoteVault.setFile('notes/b.md', 'b');
+			const remote = await remoteVault.readFromSource();
+			const fitSync = createFitSync();
+			fitSync.fit.loadLocalStore(makeLocalStore({
+				localShas: {},
+				lastFetchedRemoteShas: remote.state,
+				lastFetchedCommitSha: remote.commitSha,
+			}));
+
+			await syncAndHandleResult(fitSync, createMockNotice());
+
+			const files = localVault.getAllFilesAsRaw();
+			expect(files['notes/a.md']).toBe('a');
+			expect(files['notes/b.md']).toBe('b');
+			// Nothing was deleted from the remote.
+			expect(remoteVault.getFile('notes/a.md')).toBe('a');
+		});
+
+		it('still propagates a deletion of a file this device had synced', async () => {
+			const fitSync = createFitSync();
+			localVault.setFile('gone.md', 'x');
+			await remoteVault.setFile('gone.md', 'x');
+			await syncAndHandleResult(fitSync, createMockNotice());
+
+			localVault.deleteFile('gone.md');
+			await syncAndHandleResult(fitSync, createMockNotice());
+
+			expect(remoteVault.getFile('gone.md')).toBeUndefined();
+		});
+	});
+
 	describe('Another device pushes the same file mid-sync (#453)', () => {
 		it('does not overwrite the other device\'s edit; the retry merges both', async () => {
 			const fitSync = createFitSync();

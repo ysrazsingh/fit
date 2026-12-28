@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, Plugin, SettingTab, TAbstractFile, setIcon } from 'obsidian';
+import { ItemView, Notice, Plugin, SettingTab, TAbstractFile, setIcon } from 'obsidian';
 import { FitStatusModal } from '@/fitStatusModal';
 import { renderExplanation, type AutoSyncInfo } from '@/fitStatusExplainer';
 import { Fit } from '@/fit';
@@ -80,7 +80,7 @@ export default class FitPlugin extends Plugin {
 	private statusBarEl: HTMLElement | null = null;
 	private syncStatus: SyncStatus = 'idle';
 	private conflictCount = 0;
-	private noteSyncButtons = new Map<MarkdownView, HTMLElement>();
+	private noteSyncButtons = new Map<ItemView, HTMLElement>();
 
 	// if settings not configured, open settings to let user quickly setup
 	// Note: this is not a stable feature and might be disabled at any point in the future
@@ -563,14 +563,15 @@ export default class FitPlugin extends Plugin {
 	}
 
 	/**
-	 * Adds (or removes, per showNoteSyncButton) a sync button to every open note's header.
+	 * Adds (or removes, per showNoteSyncButton) a sync button to the header of every open tab:
+	 * notes, empty "New tab" pages, canvases and so on. Sidebar panels are skipped.
 	 * Called on every layout change so new tabs and panes get one too.
 	 */
 	refreshNoteSyncButtons = (): void => {
-		const views = new Set<MarkdownView>();
+		const views = new Set<ItemView>();
 		if (this.settings?.showNoteSyncButton) {
-			this.app.workspace.getLeavesOfType('markdown').forEach(leaf => {
-				if (leaf.view instanceof MarkdownView) views.add(leaf.view);
+			this.app.workspace.iterateRootLeaves(leaf => {
+				if (leaf.view instanceof ItemView) views.add(leaf.view);
 			});
 		}
 		for (const [view, button] of this.noteSyncButtons) {

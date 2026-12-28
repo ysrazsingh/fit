@@ -1554,6 +1554,36 @@ export class FitSync implements IFitSync {
 				this.fit.deferTrackingForCurrentSync(unreadableReconcilePaths);
 			}
 
+			// Pre-sync: repair never-downloaded paths. A path with a remote baseline but no local
+			// baseline was recorded as fetched without ever being written here (e.g. the settings
+			// tab's cache update when the repo was first configured). Change detection compares
+			// against that baseline, so the file would never be pulled. If it is absent locally,
+			// drop the remote baseline so it pulls as ADDED; if present and identical, adopt it;
+			// if present and different, drop it so both sides read ADDED and resolve as a clash.
+			// A file this device synced and then deleted has a local baseline, so it is not here.
+			const neverDownloaded = Object.keys(this.fit.lastFetchedRemoteShas).filter(path =>
+				!path.startsWith(".obsidian/") &&
+				!(path in this.fit.localShas) &&
+				!pendingClashSet.has(path) &&
+				this.fit.shouldSyncPath(path)
+			);
+			const repaired: string[] = [];
+			for (const path of neverDownloaded) {
+				const local = await this.fit.localVault.readPath(path);
+				if (local.status === 'unknown') continue;
+				const remoteSha = this.fit.lastFetchedRemoteShas[path];
+				const localSha = local.status === 'present' ? await LocalVault.fileSha1(path, local.content) : undefined;
+				if (localSha !== undefined && localSha === remoteSha) {
+					this.fit.localShas[path] = localSha;
+				} else {
+					delete this.fit.lastFetchedRemoteShas[path];
+					repaired.push(path);
+				}
+			}
+			if (repaired.length > 0) {
+				fitLogger.log('[FitSync] Repairing remote baselines for files never downloaded here', { paths: repaired });
+			}
+
 			// Get local and remote changes in parallel
 			// Use allSettled to ensure both operations complete (or fail) before processing
 			// This prevents out-of-order logging when one operation fails quickly

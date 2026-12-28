@@ -432,7 +432,7 @@ export abstract class AbstractInputSuggest<T> {
 	}
 }
 
-export class MarkdownView {
+export class ItemView {
 	addAction = vi.fn(() => document.createElement('div'));
 }
 
