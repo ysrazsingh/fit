@@ -740,11 +740,110 @@ describe('FitPlugin sync-on-save trigger', () => {
 	it('registerVaultEvents subscribes the save handler to vault modify events', () => {
 		const plugin = makeSaveTriggerPlugin({ syncOnSave: true });
 		plugin.app.vault = { on: vi.fn().mockReturnValue({}) } as any;
+		(plugin.app as any).workspace = { on: vi.fn().mockReturnValue({}) };
 
 		(plugin as any).registerVaultEvents();
 
 		expect(plugin.app.vault.on).toHaveBeenCalledWith('modify', expect.any(Function));
-		expect(plugin.registerEvent).toHaveBeenCalledTimes(1);
+		expect((plugin.app as any).workspace.on).toHaveBeenCalledWith('layout-change', expect.any(Function));
+		expect(plugin.registerDomEvent).toHaveBeenCalledWith(document, 'visibilitychange', expect.any(Function));
+		expect(plugin.registerDomEvent).toHaveBeenCalledWith(window, 'online', expect.any(Function));
+	});
+});
+
+describe('FitPlugin follow-up syncs', () => {
+	function makeFollowUpPlugin() {
+		const plugin = makePlugin();
+		plugin.settings = {
+			...DEFAULT_SETTINGS,
+			pat: 'token', owner: 'alice', repo: 'notes', branch: 'main',
+			notifyChanges: false, notifyConflicts: false,
+		};
+		plugin.fit = { loadLocalStore: vi.fn(), loadSettings: vi.fn() } as any;
+		plugin.fitSyncRibbonIconEl = { addClass: vi.fn(), removeClass: vi.fn() } as any;
+		return { plugin, stub: plugin.fitSync as unknown as StubFitSync };
+	}
+	const ok = { success: true, changeGroups: [], clash: [] };
+
+	it('retries straight away when another device pushed during the sync (#453)', async () => {
+		const { plugin, stub } = makeFollowUpPlugin();
+		stub.sync
+			.mockResolvedValueOnce({ success: false, error: { type: 'remote_changed', message: 'moved' } })
+			.mockResolvedValueOnce(ok);
+
+		await plugin.triggerManualSync();
+
+		expect(stub.sync).toHaveBeenCalledTimes(2);
+	});
+
+	it('runs one more sync to push an auto-merge written locally', async () => {
+		const { plugin, stub } = makeFollowUpPlugin();
+		stub.sync
+			.mockResolvedValueOnce({ ...ok, pendingPush: ['note.md'] })
+			.mockResolvedValueOnce(ok);
+
+		await plugin.triggerManualSync();
+
+		expect(stub.sync).toHaveBeenCalledTimes(2);
+	});
+
+	it('stops after a bounded number of follow-ups', async () => {
+		const { plugin, stub } = makeFollowUpPlugin();
+		stub.sync.mockResolvedValue({ success: false, error: { type: 'remote_changed', message: 'moved' } });
+
+		await plugin.triggerManualSync();
+
+		expect(stub.sync).toHaveBeenCalledTimes(3);
+	});
+
+	it('queues a manual sync requested while one is running, instead of dropping it', async () => {
+		const { plugin, stub } = makeFollowUpPlugin();
+		stub.sync.mockResolvedValue(ok);
+		stub.isActive = true;
+
+		await plugin.triggerManualSync();
+		expect(stub.sync).not.toHaveBeenCalled();
+
+		stub.isActive = false;
+		(plugin as any).runQueuedManualSync();
+		await vi.waitFor(() => expect(stub.sync).toHaveBeenCalledTimes(1));
+	});
+});
+
+describe('FitPlugin sync-on-resume trigger', () => {
+	function makeResumePlugin(settingsOverride: Partial<typeof DEFAULT_SETTINGS> = {}, lastSyncedAt?: number) {
+		const plugin = makePlugin();
+		plugin.settings = {
+			...DEFAULT_SETTINGS,
+			pat: 'token', owner: 'alice', repo: 'notes', branch: 'main',
+			autoSync: 'on', notifyChanges: false, notifyConflicts: false,
+			...settingsOverride,
+		};
+		plugin.localStore = { ...plugin.localStore, lastSyncedAt };
+		plugin.fit = { loadLocalStore: vi.fn(), loadSettings: vi.fn() } as any;
+		plugin.fitSyncRibbonIconEl = { addClass: vi.fn(), removeClass: vi.fn() } as any;
+		(plugin.fitSync as unknown as StubFitSync).sync.mockResolvedValue({ success: true, changeGroups: [], clash: [] });
+		return { plugin, stub: plugin.fitSync as unknown as StubFitSync };
+	}
+
+	it('syncs when the app returns to the foreground after a while', async () => {
+		const { plugin, stub } = makeResumePlugin({}, Date.now() - 5 * 60000);
+		plugin.handleResume();
+		await vi.waitFor(() => expect(stub.sync).toHaveBeenCalledWith(expect.anything(), { isAutoSync: true }));
+	});
+
+	it('skips when the last sync was moments ago', () => {
+		const { plugin, stub } = makeResumePlugin({}, Date.now() - 5000);
+		plugin.handleResume();
+		expect(stub.sync).not.toHaveBeenCalled();
+	});
+
+	it('skips when auto sync is off or the trigger is disabled', () => {
+		for (const override of [{ autoSync: 'off' as const }, { syncOnResume: false }]) {
+			const { plugin, stub } = makeResumePlugin(override, 0);
+			plugin.handleResume();
+			expect(stub.sync).not.toHaveBeenCalled();
+		}
 	});
 });
 

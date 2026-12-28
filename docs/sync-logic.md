@@ -750,7 +750,7 @@ Canvas files are JSON with the schema `{ nodes: [{id, ...}], edges: [{id, ...}] 
 - Keys present on only one side → included from that side
 - Parse failure or non-object root → falls back to `_fit/` clash file
 
-**Result:** merged content written to the local file, SHA stored in baseline, path excluded from `pendingClashes`. From the user's perspective, no clash ever occurred.
+**Result:** merged content written to the local file, path excluded from `pendingClashes`. The baseline keeps the pre-merge local SHA, not the merged one, so the next sync reads the merged file as a local edit and pushes it (the push step runs before the merge is written). `SyncResult.pendingPush` lists these paths and the plugin runs that next sync straight away. From the user's perspective, no clash ever occurred.
 
 **Implementation:** [`src/util/jsonMerge.ts`](../src/util/jsonMerge.ts) (merge engine + `CANVAS_MERGE_SPEC`/`GENERIC_JSON_MERGE_SPEC`/`mergeSpecForPath`), [`src/remoteGitHubVault.ts`](../src/remoteGitHubVault.ts) (`readFileBlobBySha` for base fetch), [`src/fitSync.ts`](../src/fitSync.ts) (parallel base pre-fetch + JSON auto-merge block before `clashFiles` computation). Dispatch is format-driven (`Fit.resolveSyncFormat`), not a `.canvas`-only special case — any path (protected or ordinary vault) resolving to `format: "json"` (explicit `.fitattributes.json` entry, or the filetype default for `.canvas`/`.json` vault paths) goes through this engine at clash time.
 
@@ -1141,6 +1141,10 @@ Entry points in [src/fitPlugin.ts](../src/fitPlugin.ts), all running a full sync
 - **Interval:** every `checkEveryXMinutes` when `autoSync` is `on` (or `muted`, which suppresses the notices); `remind` only prompts.
 - **On open:** one sync at launch when `syncOnOpen` is set.
 - **On save:** `syncOnSave` listens for vault `modify` events and runs a sync 30 seconds after the last save (a trailing debounce, so a burst of saves coalesces). The `isActive` check matters: FIT's own pull writes fire `modify` too, and without it every sync would schedule another no-op sync.
+- **On resume:** `syncOnResume` (default on, needs `autoSync` `on`/`muted`) syncs when the document becomes visible again or the browser reports `online`, if the last sync is more than a minute old. Mobile OSes suspend the interval timer in the background, so this is what pulls other devices' changes when the app is reopened.
+- **Manual:** the ribbon icon, the desktop status bar entry (shows last sync / syncing / failed / conflict count), the note header button (`showNoteSyncButton`), and the command palette. A manual request made while a sync runs is queued and run once it finishes, not dropped.
+
+**Follow-up syncs.** `FitPlugin.executeSyncWithFollowUps` runs up to two more syncs straight away when one leaves work behind: a push refused with `remote_changed` (see Concurrency Control), or `pendingPush` paths (auto-merges written locally after the push step). Change lists from every round are combined into one notice.
 
 ## 🔒 Concurrency Control
 
@@ -1178,7 +1182,7 @@ sequenceDiagram
 
 **What's allowed:** User editing during sync (SHAs from in-memory content, changes detected next sync)
 
-**Multi-device:** Not prevented - GitHub handles conflicts, sync retries after pull
+**Multi-device:** The push is pinned to the commit the sync read (`applyChanges`' `expectedParentCommitSha`). If another device pushed in between, `RemoteGitHubVault.applyChanges` throws `VaultError.remoteChanged` instead of building on a tree this sync never compared against, and a non-fast-forward rejection of the (unforced) ref update is reported the same way. Nothing is written locally or persisted for that sync; the plugin retries at once, and the retry pulls the other device's change and pushes, merges or clashes as usual (#453).
 
 ## ⚡ Performance Characteristics
 

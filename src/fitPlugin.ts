@@ -1,4 +1,4 @@
-import { Notice, Plugin, SettingTab, TAbstractFile } from 'obsidian';
+import { MarkdownView, Notice, Plugin, SettingTab, TAbstractFile, setIcon } from 'obsidian';
 import { FitStatusModal } from '@/fitStatusModal';
 import { renderExplanation, type AutoSyncInfo } from '@/fitStatusExplainer';
 import { Fit } from '@/fit';
@@ -48,6 +48,14 @@ type SyncOutcome =
  * @see Fit - Data access layer for local/remote storage
  */
 const SAVE_SYNC_DEBOUNCE_MS = 30000;
+// Sync on resume is skipped when the last sync is more recent than this.
+const RESUME_SYNC_MIN_GAP_MS = 60000;
+// Extra syncs run straight after one that left work behind: a push refused because another
+// device pushed first (#453), or an auto-merge that is on disk but not yet pushed.
+const MAX_FOLLOW_UP_SYNCS = 2;
+const STATUS_BAR_REFRESH_MS = 30000;
+
+type SyncStatus = 'idle' | 'syncing' | 'error' | 'conflicts';
 
 export default class FitPlugin extends Plugin {
 	// Assigned in onload(), which Obsidian runs before anything else uses the plugin.
@@ -68,6 +76,11 @@ export default class FitPlugin extends Plugin {
 	private activeManualSyncRequests = 0; // Track number of active manual sync attempts
 	private currentSyncNotice: FitNotice | null = null; // The active sync notice (shared by concurrent requests)
 	private saveSyncDebounceTimer: number | null = null; // Pending debounced sync after a file save
+	private manualSyncQueued = false; // Manual sync requested while another sync was running
+	private statusBarEl: HTMLElement | null = null;
+	private syncStatus: SyncStatus = 'idle';
+	private conflictCount = 0;
+	private noteSyncButtons = new Map<MarkdownView, HTMLElement>();
 
 	// if settings not configured, open settings to let user quickly setup
 	// Note: this is not a stable feature and might be disabled at any point in the future
@@ -319,15 +332,22 @@ export default class FitPlugin extends Plugin {
 		fitLogger.log(`[Plugin] ${triggerType === 'manual' ? 'Manual' : 'Auto'} sync requested`);
 
 		if (this.fitSync.isActive) {
-			fitLogger.log('[Plugin] Sync already in progress - ignoring request', { triggerType });
+			// A click during a sync is queued, not dropped: edits made since that sync started
+			// would otherwise wait for the next timer tick.
+			if (triggerType === 'manual' && !this.manualSyncQueued) {
+				this.manualSyncQueued = true;
+				new Notice('FIT: sync in progress, will sync again when it finishes.', 3000);
+			}
+			fitLogger.log('[Plugin] Sync already in progress', { triggerType, queued: triggerType === 'manual' });
 			return;
 		}
 
 		this.onSyncStart(triggerType);
+		this.setSyncStatus('syncing');
 
 		let outcome: SyncOutcome;
 		try {
-			outcome = await this.executeSync(triggerType);
+			outcome = await this.executeSyncWithFollowUps(triggerType);
 		} catch (error) {
 			// Catch any unhandled exceptions (programming errors, unexpected failures)
 			const errorMsg = error instanceof Error ? error.message : String(error);
@@ -343,6 +363,8 @@ export default class FitPlugin extends Plugin {
 			// Show error in notice and clean up state
 			this.currentSyncNotice?.setMessage(fullMessage, true);
 			this.onSyncError(triggerType);
+			this.setSyncStatus('error');
+			this.runQueuedManualSync();
 			return;
 		}
 
@@ -351,7 +373,7 @@ export default class FitPlugin extends Plugin {
 			case 'success':
 				// Record sync timestamp for status display
 				this.localStore = { ...this.localStore, lastSyncedAt: Date.now() };
-				void this.saveLocalStore();
+				await this.saveLocalStore();
 
 				// Show optional notifications
 				if (this.settings.notifyConflicts) {
@@ -374,18 +396,22 @@ export default class FitPlugin extends Plugin {
 
 				// Clean up and nullify notice reference (success can nullify)
 				this.onSyncEnd(triggerType);
+				this.conflictCount = outcome.result.clash.length;
+				this.setSyncStatus(this.conflictCount > 0 ? 'conflicts' : 'idle');
 				break;
 
 			case 'already-syncing':
 				// Rare race: passed isActive check but sync() was claimed before we reached it.
 				// onSyncStart already ran, so undo its counter increment.
 				this.onSyncEnd(triggerType);
+				this.setSyncStatus(this.conflictCount > 0 ? 'conflicts' : 'idle');
 				break;
 
 			case 'not-configured':
 				// Settings check failed, sync didn't start
 				// No notice to clean up (onSyncStart didn't create one if settings invalid)
 				this.onSyncError(triggerType);
+				this.setSyncStatus('idle');
 				break;
 
 			case 'error':
@@ -394,8 +420,53 @@ export default class FitPlugin extends Plugin {
 
 				// Clean up state WITHOUT nullifying the error notice reference
 				this.onSyncError(triggerType);
+				this.setSyncStatus('error');
 				break;
 		}
+
+		this.runQueuedManualSync();
+	}
+
+	/**
+	 * Runs a sync, then up to MAX_FOLLOW_UP_SYNCS more while the last one left work behind,
+	 * so a single click (or timer tick) ends with both sides identical:
+	 * - `remote_changed`: another device pushed while this sync ran, and the push was refused
+	 *   rather than overwrite it (#453). The retry pulls their change and pushes or merges ours.
+	 * - `pendingPush`: an auto-merge was written locally after this sync's push step.
+	 * Change lists from every round are combined so the user sees everything that happened.
+	 */
+	private async executeSyncWithFollowUps(triggerType: 'manual' | 'auto'): Promise<SyncOutcome> {
+		let outcome = await this.executeSync(triggerType);
+		const earlierGroups: Array<{ heading: string, changes: Array<{ path: string, type: string }> }> = [];
+
+		for (let round = 1; round <= MAX_FOLLOW_UP_SYNCS; round++) {
+			const remoteMoved = outcome.status === 'error' && outcome.error.type === 'remote_changed';
+			const pendingPush = outcome.status === 'success' ? outcome.result.pendingPush ?? [] : [];
+			if (!remoteMoved && pendingPush.length === 0) break;
+
+			fitLogger.log('[Plugin] Running follow-up sync', { round, remoteMoved, pendingPush });
+			if (outcome.status === 'success') earlierGroups.push(...outcome.result.changeGroups);
+			outcome = await this.executeSync(triggerType);
+		}
+
+		if (outcome.status === 'success' && earlierGroups.length > 0) {
+			const combined = outcome.result.changeGroups.map(group => ({
+				heading: group.heading,
+				changes: [
+					...earlierGroups.filter(g => g.heading === group.heading).flatMap(g => g.changes),
+					...group.changes,
+				],
+			})) as typeof outcome.result.changeGroups;
+			outcome = { ...outcome, result: { ...outcome.result, changeGroups: combined } };
+		}
+		return outcome;
+	}
+
+	/** A manual sync asked for while another sync ran is run once that one finishes. */
+	private runQueuedManualSync(): void {
+		if (!this.manualSyncQueued || this.fitSync.isActive) return;
+		this.manualSyncQueued = false;
+		void this.executeSyncWithUICoordination('manual');
 	}
 
 	// ============================================================================
@@ -438,6 +509,99 @@ export default class FitPlugin extends Plugin {
 		this.fitSyncRibbonIconEl = this.addRibbonIcon('github', 'Sync to GitHub', this.triggerManualSync);
 		this.fitSyncRibbonIconEl.addClass('fit-sync-ribbon-el');
 	}
+
+	/**
+	 * Desktop status bar entry showing the last sync outcome; click to sync.
+	 * Obsidian mobile has no status bar, so mobile relies on the note header button instead.
+	 */
+	loadStatusBar(): void {
+		this.statusBarEl = this.addStatusBarItem();
+		this.statusBarEl.addClass('fit-status-bar', 'mod-clickable');
+		this.registerDomEvent(this.statusBarEl, 'click', () => { void this.triggerManualSync(); });
+		this.registerInterval(window.setInterval(() => this.renderStatusBar(), STATUS_BAR_REFRESH_MS));
+		this.renderStatusBar();
+	}
+
+	private setSyncStatus(status: SyncStatus): void {
+		this.syncStatus = status;
+		this.renderStatusBar();
+		for (const button of this.noteSyncButtons.values()) {
+			button.toggleClass('fit-syncing', status === 'syncing');
+		}
+	}
+
+	private renderStatusBar(): void {
+		const el = this.statusBarEl;
+		if (!el) return;
+		let text: string;
+		let icon: string;
+		switch (this.syncStatus) {
+			case 'syncing':
+				text = 'Syncing…';
+				icon = 'refresh-cw';
+				break;
+			case 'error':
+				text = 'Sync failed';
+				icon = 'alert-triangle';
+				break;
+			case 'conflicts':
+				text = `${this.conflictCount} conflict${this.conflictCount === 1 ? '' : 's'}`;
+				icon = 'git-merge';
+				break;
+			default: {
+				const last = this.localStore?.lastSyncedAt;
+				text = last ? `Synced ${formatElapsed(Date.now() - last)}` : 'Not synced yet';
+				icon = 'check';
+			}
+		}
+		el.empty();
+		const iconEl = el.createSpan({ cls: 'fit-status-icon' });
+		setIcon(iconEl, icon);
+		el.createSpan({ text: ` ${text}` });
+		el.toggleClass('fit-syncing', this.syncStatus === 'syncing');
+		el.setAttribute('aria-label', 'FIT: click to sync now');
+	}
+
+	/**
+	 * Adds (or removes, per showNoteSyncButton) a sync button to every open note's header.
+	 * Called on every layout change so new tabs and panes get one too.
+	 */
+	refreshNoteSyncButtons = (): void => {
+		const views = new Set<MarkdownView>();
+		if (this.settings?.showNoteSyncButton) {
+			this.app.workspace.getLeavesOfType('markdown').forEach(leaf => {
+				if (leaf.view instanceof MarkdownView) views.add(leaf.view);
+			});
+		}
+		for (const [view, button] of this.noteSyncButtons) {
+			if (!views.has(view)) {
+				button.remove();
+				this.noteSyncButtons.delete(view);
+			}
+		}
+		for (const view of views) {
+			if (this.noteSyncButtons.has(view)) continue;
+			const button = view.addAction('refresh-cw', 'Sync with GitHub', () => { void this.triggerManualSync(); });
+			button.addClass('fit-note-sync-button');
+			button.toggleClass('fit-syncing', this.syncStatus === 'syncing');
+			this.noteSyncButtons.set(view, button);
+		}
+	};
+
+	/**
+	 * Entry point: Obsidian came back to the foreground, or the network came back.
+	 * Mobile OSes suspend timers while the app is in the background, so without this a phone
+	 * shows stale notes until the next interval tick after reopening.
+	 */
+	handleResume = (): void => {
+		if (!this.settings?.syncOnResume || document.visibilityState !== 'visible') return;
+		if (this.settings.autoSync !== 'on' && this.settings.autoSync !== 'muted') return;
+		if (this.fitSync?.isActive) return;
+		const last = this.localStore?.lastSyncedAt ?? 0;
+		if (Date.now() - last < RESUME_SYNC_MIN_GAP_MS) return;
+		fitLogger.log('[Plugin] Resume sync requested');
+		void this.executeSyncWithUICoordination('auto');
+	};
 
 	/**
 	 * Entry point: Scheduled sync triggered (usually via timer)
@@ -489,6 +653,9 @@ export default class FitPlugin extends Plugin {
 	 */
 	registerVaultEvents(): void {
 		this.registerEvent(this.app.vault.on('modify', this.onVaultFileSaved));
+		this.registerEvent(this.app.workspace.on('layout-change', this.refreshNoteSyncButtons));
+		this.registerDomEvent(document, 'visibilitychange', this.handleResume);
+		this.registerDomEvent(window, 'online', this.handleResume);
 	}
 
 	/**
@@ -552,6 +719,7 @@ export default class FitPlugin extends Plugin {
 			this.fitSync = new FitSync(this.fit, this.saveLocalStoreCallback);
 			this.settingTab = new FitSettingTab(this.app, this);
 			this.loadRibbonIcons();
+			this.loadStatusBar();
 
 			// Add command to command palette for fit sync
 			this.addCommand({
@@ -573,6 +741,7 @@ export default class FitPlugin extends Plugin {
 			await this.startOrUpdateAutoSyncInterval();
 
 			this.registerVaultEvents();
+			this.app.workspace.onLayoutReady(this.refreshNoteSyncButtons);
 
 			// One-shot sync at launch when opted in; not awaited so a slow
 			// network never delays vault load.
@@ -589,6 +758,8 @@ export default class FitPlugin extends Plugin {
 	}
 
 	onunload() {
+		for (const button of this.noteSyncButtons.values()) button.remove();
+		this.noteSyncButtons.clear();
 		if (this.saveSyncDebounceTimer !== null) {
 			window.clearTimeout(this.saveSyncDebounceTimer);
 			this.saveSyncDebounceTimer = null;
@@ -608,7 +779,7 @@ export default class FitPlugin extends Plugin {
 					if (key == "checkEveryXMinutes" || key == "fileChangesNoticeDurationSec") {
 						obj[key] = Number(settings[key]);
 					}
-					else if (key === "notifyChanges" || key === "notifyConflicts" || key === "enableDebugLogging" || key === "syncHiddenFiles" || key === "syncOnSave" || key === "syncOnOpen") {
+					else if (key === "notifyChanges" || key === "notifyConflicts" || key === "enableDebugLogging" || key === "syncHiddenFiles" || key === "syncOnSave" || key === "syncOnOpen" || key === "syncOnResume" || key === "showNoteSyncButton") {
 						obj[key] = Boolean(settings[key]);
 					}
 					else {
@@ -769,4 +940,14 @@ export default class FitPlugin extends Plugin {
 			}
 		}
 	}
+}
+
+/** "just now", "5m ago", "3h ago", "2d ago" */
+function formatElapsed(ms: number): string {
+	const minutes = Math.floor(ms / 60000);
+	if (minutes < 1) return 'just now';
+	if (minutes < 60) return `${minutes}m ago`;
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return `${hours}h ago`;
+	return `${Math.floor(hours / 24)}d ago`;
 }
